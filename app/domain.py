@@ -13,6 +13,13 @@
 * 提交保全：事务内 ``FOR UPDATE`` 锁构建行后把 open 改为 committed。若构建已不存在
   （清理先提交），返回 ``logs_cleaned``，提示"该构建的日志已清理"，不会伪成功。
 * 清理批次互斥：同一时刻只允许一个批次，避免批次上限被并发批次放大。
+* 批次进度落库：每处理完一组（删除/跳过/失败）就在**同一事务**里写入
+  ``cleanup_run_items`` 明细并累计 ``cleanup_runs`` 计数；进程中途退出时，
+  已提交的删除与明细、计数保持一致，不会出现"整组已删、批次显示 0 组"。
+* 中断识别：每个批次持有会话级 advisory lock（租约）。正常结束时释放；
+  进程崩溃后 PostgreSQL 随会话断开自动释放。服务启动时对仍为 ``running``
+  的批次尝试取租约：取到 = 无人执行 -> 标记 ``interrupted``；取不到 =
+  仍有活动会话在执行 -> 继续显示"进行中"。
 
 "整组"语义：``builds`` 是一条构建记录，``build_logs`` 是它的多条日志，外键
 ``ON DELETE CASCADE``，删构建即整组删日志；``expires_at`` 取组内最早到期时间。
@@ -26,7 +33,7 @@ from typing import Any, Optional
 from psycopg import Connection
 from psycopg.errors import LockNotAvailable, UniqueViolation
 
-from .db import try_cleanup_mutex
+from .db import acquire_run_lease, release_run_lease, run_lease_is_free, try_cleanup_mutex
 
 
 class DomainError(Exception):
@@ -96,6 +103,12 @@ class DeleteOutcome:
     total_deleted_logs: int = 0
     mutex_busy: bool = False
     elapsed_ms: int = 0
+    status: str = "finished"
+    error: Optional[str] = None
+
+    @property
+    def interrupted(self) -> bool:
+        return self.status == "interrupted"
 
     @property
     def reached_limit(self) -> bool:
@@ -352,10 +365,41 @@ def list_open_guards(conn: Connection) -> list[dict]:
 
 # ---------------------------------------------------------------- 清理批次
 
-def _delete_build(conn: Connection, build_id: int) -> tuple[str, int]:
-    """在独立事务里删一组构建。
+def _record_item(conn: Connection, run_id: int, item: dict, kind: str) -> None:
+    """写入一条批次明细。调用方与删除/计数在同一事务内，一起提交。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO cleanup_run_items (run_id, build_id, build_name, "
+            "project, log_count, expires_at, outcome, error) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (run_id, item["build_id"], item["build_name"],
+             item.get("project"), item.get("log_count", 0),
+             item["expires_at"], kind, item.get("error")),
+        )
 
-    返回 outcome：deleted / locked / preserved / gone。
+
+def _bump_run(conn: Connection, run_id: int, *, deleted_builds: int = 0,
+              deleted_logs: int = 0, skipped_locked: int = 0,
+              skipped_preserved: int = 0, failed_builds: int = 0) -> None:
+    """累计批次计数。与明细同事务，保证同一页的合计和明细永远对得上。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE cleanup_runs SET deleted_builds = deleted_builds + %s, "
+            "deleted_logs = deleted_logs + %s, skipped_locked = skipped_locked + %s, "
+            "skipped_preserved = skipped_preserved + %s, failed_builds = failed_builds + %s "
+            "WHERE id = %s",
+            (deleted_builds, deleted_logs, skipped_locked, skipped_preserved,
+             failed_builds, run_id),
+        )
+
+
+def _delete_build(conn: Connection, build_id: int, run_id: Optional[int] = None,
+                  item: Optional[dict] = None) -> tuple[str, int]:
+    """删除一组构建、写明细并累计批次计数，全部在同一个事务里提交。
+
+    返回 outcome：deleted / locked / preserved / gone / failed。
+    任一环节（删除或明细/计数写入）失败都整体回滚：该组构建及其全部日志原样
+    保留，不会出现"日志删了但明细没留下"。
     """
     try:
         with conn.cursor() as cur:
@@ -392,6 +436,11 @@ def _delete_build(conn: Connection, build_id: int) -> tuple[str, int]:
             if cur.rowcount != 1:
                 conn.rollback()
                 return "gone", 0
+
+            if run_id is not None and item is not None:
+                item["log_count"] = log_count
+                _record_item(conn, run_id, item, "deleted")
+                _bump_run(conn, run_id, deleted_builds=1, deleted_logs=log_count)
         conn.commit()
         return "deleted", log_count
     except LockNotAvailable:
@@ -402,11 +451,25 @@ def _delete_build(conn: Connection, build_id: int) -> tuple[str, int]:
         raise
 
 
+def _record_outcome(conn: Connection, run_id: int, item: dict, kind: str) -> None:
+    """非删除结果（locked / preserved / failed）的明细与计数落库。"""
+    with conn.cursor() as cur:
+        _record_item(conn, run_id, item, kind)
+        if kind == "locked":
+            _bump_run(conn, run_id, skipped_locked=1)
+        elif kind == "preserved":
+            _bump_run(conn, run_id, skipped_preserved=1)
+        else:
+            _bump_run(conn, run_id, failed_builds=1)
+    conn.commit()
+
+
 def run_cleanup(conn: Connection, actor: str, limit: int) -> DeleteOutcome:
     """按到期先后整组删除未保全的过期日志及其构建记录，最多 limit 组。
 
     被保全锁住的构建只跳过、不消耗上限，继续处理其他构建；它们仍留在可清理
-    集合中，下一批会再次被检查。
+    集合中，下一批会再次被检查。每处理完一组就落库明细与计数，进程中途退出
+    也能保留已删除的实际结果；正常结束时把批次标记为 finished。
     """
     if limit < 1:
         raise DomainError("每批构建数上限必须大于 0。")
@@ -422,11 +485,14 @@ def run_cleanup(conn: Connection, actor: str, limit: int) -> DeleteOutcome:
         started = _utcnow()
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO cleanup_runs (actor, batch_limit, started_at) "
-                "VALUES (%s, %s, %s) RETURNING id",
+                "INSERT INTO cleanup_runs (actor, batch_limit, status, started_at) "
+                "VALUES (%s, %s, 'running', %s) RETURNING id",
                 (actor, limit, started),
             )
             outcome.run_id = int(cur.fetchone()[0])
+            # 在提交批次行之前先持有租约：任何能看到 running 行的会话，都能看到
+            # 这把锁已被本会话持有，启动恢复不会误判为"已中断"。
+            leased = acquire_run_lease(conn, outcome.run_id)
         conn.commit()
 
         candidates = load_builds(conn, expired_only=True, now=_utcnow())
@@ -436,16 +502,6 @@ def run_cleanup(conn: Connection, actor: str, limit: int) -> DeleteOutcome:
             for build in candidates:
                 if len(outcome.deleted) >= limit:
                     break
-                try:
-                    result, log_count = _delete_build(conn, build.id)
-                except Exception as exc:  # 单个构建失败不拖垮整批
-                    outcome.failed.append({
-                        "build_id": build.id, "build_name": build.name,
-                        "project": build.project, "log_count": build.log_count,
-                        "expires_at": build.expires_at,
-                        "error": str(exc)[:200],
-                    })
-                    continue
                 item = {
                     "build_id": build.id,
                     "build_name": build.name,
@@ -454,52 +510,81 @@ def run_cleanup(conn: Connection, actor: str, limit: int) -> DeleteOutcome:
                     "expires_at": build.expires_at,
                     "log_count": build.log_count,
                 }
+                try:
+                    result, log_count = _delete_build(
+                        conn, build.id, outcome.run_id, dict(item)
+                    )
+                except Exception as exc:  # 单个构建失败不拖垮整批
+                    error = str(exc)[:200]
+                    failed = dict(item, error=error)
+                    outcome.failed.append(failed)
+                    try:
+                        _record_outcome(conn, outcome.run_id, failed, "failed")
+                    except Exception:  # 连明细都写不进去时，本组构建仍完好保留
+                        conn.rollback()
+                        failed["error"] = f"{error}（明细记录失败）"
+                        outcome.failed[-1] = failed
+                    continue
+
                 if result == "deleted":
                     item["log_count"] = log_count
                     outcome.deleted.append(item)
                     outcome.total_deleted_logs += log_count
                 elif result in ("locked", "preserved"):
+                    # 被跳过/保留的构建也落明细，便于核对合计与明细。
                     outcome.skipped.append(item)
                     if result == "locked":
                         outcome.skipped_locked.append(item)
                     else:
                         outcome.skipped_preserved.append(item)
+                    try:
+                        _record_outcome(conn, outcome.run_id, item, result)
+                    except Exception:
+                        conn.rollback()
                 # gone：扫描后被其他批次删除，不记录
-        finally:
+
             outcome.remaining_eligible = count_eligible(conn)
+            _finish_run(conn, outcome, status="finished")
+        except BaseException as exc:
+            conn.rollback()
+            outcome.status = "interrupted"
+            outcome.error = str(exc)[:200]
+            try:
+                outcome.remaining_eligible = count_eligible(conn)
+            except Exception:
+                conn.rollback()
+            try:
+                _finish_run(conn, outcome, status="interrupted", error=outcome.error)
+            except Exception:
+                conn.rollback()
+            raise
+        finally:
             outcome.elapsed_ms = int((_utcnow() - started).total_seconds() * 1000)
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE cleanup_runs SET deleted_builds = %s, deleted_logs = %s, "
-                    "skipped_locked = %s, skipped_preserved = %s, remaining_eligible = %s, "
-                    "finished_at = now() WHERE id = %s",
-                    (len(outcome.deleted), outcome.total_deleted_logs,
-                     len(outcome.skipped_locked), len(outcome.skipped_preserved),
-                     outcome.remaining_eligible, outcome.run_id),
-                )
-                for item, kind in (
-                    [(i, "deleted") for i in outcome.deleted]
-                    + [(i, "locked") for i in outcome.skipped_locked]
-                    + [(i, "preserved") for i in outcome.skipped_preserved]
-                    + [(i, "failed") for i in outcome.failed]
-                ):
-                    cur.execute(
-                        "INSERT INTO cleanup_run_items (run_id, build_id, build_name, "
-                        "project, log_count, expires_at, outcome) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                        (outcome.run_id, item["build_id"], item["build_name"],
-                         item.get("project"), item.get("log_count", 0),
-                         item["expires_at"], kind),
-                    )
-            conn.commit()
+            if leased:
+                release_run_lease(conn, outcome.run_id)
     return outcome
+
+
+def _finish_run(conn: Connection, outcome: DeleteOutcome, *, status: str,
+                error: Optional[str] = None) -> None:
+    """把批次收尾（正常结束或异常中断）落库。
+
+    计数由每组的实时累加得来，这里只补收尾字段；明细已逐组写入。
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE cleanup_runs SET status = %s, remaining_eligible = %s, "
+            "finished_at = now(), error = COALESCE(%s, error) WHERE id = %s",
+            (status, outcome.remaining_eligible, error, outcome.run_id),
+        )
+    conn.commit()
 
 
 def post_cleanup_summary(outcome: DeleteOutcome) -> str:
     """把一次批次结果压缩成值班员可读的一句话。"""
     if outcome.mutex_busy:
         return "另一个清理批次正在执行，请稍后再试。"
-    if not outcome.deleted and not outcome.skipped:
+    if not outcome.deleted and not outcome.skipped and not outcome.failed:
         return "没有可清理的过期构建。"
     msg = (
         f"批次 #{outcome.run_id} 完成：整组删除 {len(outcome.deleted)} 个构建、"
@@ -516,45 +601,101 @@ def post_cleanup_summary(outcome: DeleteOutcome) -> str:
     return msg
 
 
-def count_eligible(conn: Connection) -> int:
+def recover_interrupted_runs(conn: Connection) -> int:
+    """服务启动时收尾上次进程遗留的 running 批次。
+
+    每个批次在执行期间持有会话级租约锁；进程正常结束会释放，崩溃退出后 PostgreSQL
+    会随会话断开自动释放。因此：
+
+    * 能取到租约 -> 已没有活动会话在跑，标记 ``interrupted``，已落库的明细与计数
+      保持原样，值班员可打开原批次链接看到实际删掉的构建与各组日志条数；
+    * 取不到租约 -> 仍有 worker 正在执行，保持 ``running``（页面显示进行中）。
+
+    网络级故障（数据库连接被掐断）时无法确认租约状态，批次保持 running，
+    等待下次启动或租约自然释放，不做误判。
+    """
+    interrupted = 0
     with conn.cursor() as cur:
-        cur.execute("SELECT count(*) FROM builds WHERE expires_at <= now()")
+        cur.execute(
+            "SELECT id FROM cleanup_runs WHERE status = 'running' "
+            "AND finished_at IS NULL ORDER BY id"
+        )
+        pending = [row[0] for row in cur.fetchall()]
+    conn.commit()
+
+    for run_id in pending:
+        if not run_lease_is_free(conn, run_id):
+            # 有活动会话持锁：批次仍在执行。
+            continue
+        try:
+            with conn.cursor() as cur:
+                # 重启前已删掉的构建不会出现在 running 批次明细里（每组与删除
+                # 同事务写入），因此这里只补状态与收尾字段，不重算计数。
+                cur.execute(_COUNT_ELIGIBLE_SQL)
+                remaining = int(cur.fetchone()[0])
+                cur.execute(
+                    "UPDATE cleanup_runs SET status = 'interrupted', finished_at = now(), "
+                    "remaining_eligible = %s, error = COALESCE(error, %s) "
+                    "WHERE id = %s AND status = 'running'",
+                    (remaining,
+                     "清理进程在批次执行中途退出，已保留中断前实际删除的构建与日志条数。",
+                     run_id),
+                )
+            conn.commit()
+            interrupted += 1
+        except Exception:
+            conn.rollback()
+            raise
+    return interrupted
+
+
+def count_eligible(conn: Connection) -> int:
+    """剩余可清理的过期构建数：排除保全进行中/已保全的构建。"""
+    with conn.cursor() as cur:
+        cur.execute(_COUNT_ELIGIBLE_SQL)
         count = int(cur.fetchone()[0])
     conn.commit()
     return count
 
 
+# 可清理的过期构建：排除保全进行中/已保全的构建。批次收尾和中断恢复共用。
+_COUNT_ELIGIBLE_SQL = (
+    "SELECT count(*) FROM builds b WHERE b.expires_at <= now() "
+    "AND NOT EXISTS (SELECT 1 FROM guard_events g WHERE g.build_id = b.id "
+    "                AND g.state IN ('open', 'committed'))"
+)
+
+
+def _run_from_row(r: tuple) -> dict:
+    return {
+        "id": r[0], "actor": r[1], "batch_limit": r[2], "status": r[3],
+        "deleted_builds": r[4], "deleted_logs": r[5], "skipped_locked": r[6],
+        "skipped_preserved": r[7], "failed_builds": r[8], "remaining_eligible": r[9],
+        "error": r[10], "started_at": r[11], "finished_at": r[12],
+        "running": r[3] == "running",
+        "interrupted": r[3] == "interrupted",
+    }
+
+
+_RUN_SELECT = (
+    "SELECT id, actor, batch_limit, status, deleted_builds, deleted_logs, "
+    "skipped_locked, skipped_preserved, failed_builds, remaining_eligible, error, "
+    "started_at, finished_at FROM cleanup_runs"
+)
+
+
 def fetch_run(conn: Connection, run_id: int) -> Optional[dict]:
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, actor, batch_limit, deleted_builds, deleted_logs, skipped_locked, "
-            "skipped_preserved, remaining_eligible, started_at, finished_at "
-            "FROM cleanup_runs WHERE id = %s",
-            (run_id,),
-        )
+        cur.execute(_RUN_SELECT + " WHERE id = %s", (run_id,))
         r = cur.fetchone()
-    conn.commit()
-    if r is None:
-        return None
-    return {"id": r[0], "actor": r[1], "batch_limit": r[2], "deleted_builds": r[3],
-            "deleted_logs": r[4], "skipped_locked": r[5], "skipped_preserved": r[6],
-            "remaining_eligible": r[7], "started_at": r[8], "finished_at": r[9]}
+    return _run_from_row(r) if r is not None else None
 
 
 def fetch_runs(conn: Connection, limit: int = 20) -> list[dict]:
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, actor, batch_limit, deleted_builds, deleted_logs, skipped_locked, "
-            "skipped_preserved, remaining_eligible, started_at, finished_at "
-            "FROM cleanup_runs ORDER BY id DESC LIMIT %s",
-            (limit,),
-        )
-        return [
-            {"id": r[0], "actor": r[1], "batch_limit": r[2], "deleted_builds": r[3],
-             "deleted_logs": r[4], "skipped_locked": r[5], "skipped_preserved": r[6],
-             "remaining_eligible": r[7], "started_at": r[8], "finished_at": r[9]}
-            for r in cur.fetchall()
-        ]
+        cur.execute(_RUN_SELECT + " ORDER BY id DESC LIMIT %s", (limit,))
+        rows = cur.fetchall()
+    return [_run_from_row(r) for r in rows]
 
 
 def fetch_run_items(conn: Connection, run_ids: list[int]) -> dict[int, list[dict]]:
@@ -562,15 +703,17 @@ def fetch_run_items(conn: Connection, run_ids: list[int]) -> dict[int, list[dict
         return {}
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT run_id, build_id, build_name, project, log_count, expires_at, outcome "
-            "FROM cleanup_run_items WHERE run_id = ANY(%s) ORDER BY expires_at, build_id",
+            "SELECT run_id, build_id, build_name, project, log_count, expires_at, outcome, "
+            "error FROM cleanup_run_items WHERE run_id = ANY(%s) "
+            "ORDER BY expires_at, build_id",
             (run_ids,),
         )
         out: dict[int, list[dict]] = {}
         for r in cur.fetchall():
             out.setdefault(r[0], []).append(
                 {"build_id": r[1], "build_name": r[2], "project": r[3],
-                 "log_count": r[4], "expires_at": r[5], "outcome": r[6]}
+                 "log_count": r[4], "expires_at": r[5], "outcome": r[6],
+                 "error": r[7]}
             )
         return out
 

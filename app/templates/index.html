@@ -86,14 +86,20 @@
   <div class="panel" style="margin-bottom:12px">
     <div class="row">
       <strong>批次 #{{ run.id }}</strong>
+      {% if run.status == 'running' %}<span class="badge badge-open">进行中</span>
+      {% elif run.status == 'interrupted' %}<span class="badge badge-expired">已中断</span>
+      {% else %}<span class="badge badge-done">已完成</span>{% endif %}
       <span class="hint">{{ run.actor }} · {{ run.started_at|dt }} · 上限 {{ run.batch_limit }}</span>
       <span class="spacer" style="flex:1"></span>
       <a class="btn btn-small" href="{{ url_for('main.run_detail', run_id=run.id) }}">批次详情</a>
     </div>
     <p class="hint" style="margin:8px 0 6px">
       删除 {{ run.deleted_builds }} 个构建 / {{ run.deleted_logs }} 条日志；
-      跳过被锁 {{ run.skipped_locked }}；保留已保全 {{ run.skipped_preserved }}；
+      跳过被锁 {{ run.skipped_locked }}；保留已保全 {{ run.skipped_preserved }}{% if run.failed_builds %}；
+      失败 {{ run.failed_builds }}{% endif %}；
       剩余待清理 {{ run.remaining_eligible }}。
+      {% if run.status == 'running' %}（仍在执行中，计数为当前进度）{% endif %}
+      {% if run.status == 'interrupted' %}（执行中断，以下为中断前已落库的实际结果）{% endif %}
     </p>
     {% if run['items'] %}
       <table>

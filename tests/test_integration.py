@@ -46,7 +46,7 @@ except Exception:  # pragma: no cover
 
 if DB_URL and psycopg:
     from app import domain
-    from app.db import init_schema
+    from app.db import init_schema, run_lease_is_free
 
 
 def _connect(schema: str | None = None) -> "Connection":
@@ -313,6 +313,250 @@ class CleanupTests(DatabaseTestCase):
             self.assertEqual(cur.fetchone()[0], 0)
         self.conn.commit()
 
+    # -------------------------------------------------- 明细/计数/中断恢复
+
+    def _fetch_run(self, run_id: int) -> dict:
+        return domain.fetch_run(self.conn, run_id)
+
+    def test_run_counts_match_items_on_same_read(self):
+        """同一批次的合计与明细来自同一快照，逐项加总必须一致。"""
+        for i in range(6):
+            self._make_build(f"grp{i}", -i - 1, log_count=i + 2)
+        keep = self._make_build("keep", -20, log_count=3)
+        domain.begin_guard(self.conn, keep, "oncall")
+        domain.commit_guard(self.conn, keep, "oncall")
+
+        outcome = domain.run_cleanup(self.conn, "oncall", limit=10)
+        run = self._fetch_run(outcome.run_id)
+        items = domain.fetch_run_items(self.conn, [outcome.run_id])[run["id"]]
+
+        deleted = [i for i in items if i["outcome"] == "deleted"]
+        preserved = [i for i in items if i["outcome"] == "preserved"]
+        self.assertEqual(run["deleted_builds"], len(deleted))
+        self.assertEqual(run["deleted_logs"], sum(i["log_count"] for i in deleted))
+        self.assertEqual(run["skipped_preserved"], len(preserved))
+        self.assertEqual(run["status"], "finished")
+
+    def test_cleanup_underway_is_visible_before_it_finishes(self):
+        """查询无需等清理结束：执行中的批次显示 running，且已有明细/计数。
+
+        让第 2 组的明细写入挂起（第 1 组已提交），再从另一条连接轮询批次状态。
+        """
+        import threading
+        import time
+
+        ids = [self._make_build(f"underway{i}", -i - 1, log_count=2) for i in range(4)]
+        second = ids[1]
+        observing: dict = {}
+
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "CREATE OR REPLACE FUNCTION test_pause_cleanup() RETURNS trigger "
+                    "LANGUAGE plpgsql AS $$ BEGIN "
+                    f"  IF NEW.build_id = {int(second)} THEN "
+                    "    PERFORM pg_advisory_xact_lock(42); "
+                    "  END IF; RETURN NULL; END $$"
+                )
+                cur.execute(
+                    "CREATE TRIGGER test_pause AFTER INSERT ON cleanup_run_items "
+                    "FOR EACH ROW EXECUTE FUNCTION test_pause_cleanup()"
+                )
+            self.conn.commit()
+            self.addCleanup(self._drop_pause_trigger)
+
+            held = _connect(self.schema)
+            with held.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(42)")  # 预占，触发暂停
+            held.commit()
+            self.addCleanup(lambda: held.closed or held.close())
+
+            def cleaner():
+                conn = _connect(self.schema)
+                try:
+                    observing["outcome"] = domain.run_cleanup(conn, "oncall", limit=10)
+                finally:
+                    conn.close()
+
+            thread = threading.Thread(target=cleaner)
+            thread.start()
+
+            probe = _connect(self.schema)
+            self.addCleanup(lambda: probe.closed or probe.close())
+            try:
+                deadline = time.monotonic() + 5
+                snapshot = None
+                while time.monotonic() < deadline:
+                    with probe.cursor() as cur:
+                        cur.execute(
+                            "SELECT id FROM cleanup_runs WHERE status = 'running' "
+                            "ORDER BY id DESC LIMIT 1"
+                        )
+                        row = cur.fetchone()
+                    snapshot = domain.fetch_run(probe, row[0]) if row else None
+                    if snapshot and snapshot["deleted_builds"] >= 1:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(snapshot)
+                self.assertEqual(snapshot["status"], "running")
+                self.assertGreaterEqual(snapshot["deleted_builds"], 1)
+                # 进行中也能读到已落库的明细，合计与明细对得上。
+                items = domain.fetch_run_items(probe, [snapshot["id"]])[snapshot["id"]]
+                deleted = [i for i in items if i["outcome"] == "deleted"]
+                self.assertGreaterEqual(len(deleted), 1)
+                self.assertEqual(snapshot["deleted_builds"], len(deleted))
+                self.assertEqual(
+                    snapshot["deleted_logs"], sum(i["log_count"] for i in deleted)
+                )
+            finally:
+                with held.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(42)")
+                held.commit()
+                thread.join(10)
+            self.assertFalse(thread.is_alive(), "清理线程未结束")
+            self.assertEqual(observing["outcome"].status, "finished")
+        finally:
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock_all()")
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+
+    def test_crash_recovery_keeps_committed_deletions_and_marks_interrupted(self):
+        """模拟清理进程中途退出：已提交的删除/明细保留，启动恢复标记为中断。"""
+        ids = [self._make_build(f"crash{i}", -i - 1, log_count=3) for i in range(5)]
+        # 用一条独立连接"执行"：插入 running 批次，删除并记录前两组，然后不结束
+        # 就断开（等价于进程被杀；会话锁随之释放）。
+        other = _connect(self.schema)
+        with other.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cleanup_runs (actor, batch_limit, status) "
+                "VALUES ('oncall', 5, 'running') RETURNING id"
+            )
+            run_id = int(cur.fetchone()[0])
+        other.commit()
+
+        for build_id in ids[:2]:
+            with other.cursor() as cur:
+                cur.execute("SELECT count(*) FROM build_logs WHERE build_id = %s", (build_id,))
+                log_count = int(cur.fetchone()[0])
+                cur.execute("DELETE FROM builds WHERE id = %s", (build_id,))
+                cur.execute(
+                    "INSERT INTO cleanup_run_items (run_id, build_id, build_name, project, "
+                    "log_count, expires_at, outcome) VALUES (%s, %s, %s, 'proj', %s, now(), "
+                    "'deleted')",
+                    (run_id, build_id, f"crash{ids.index(build_id) + 1}", log_count),
+                )
+                cur.execute(
+                    "UPDATE cleanup_runs SET deleted_builds = deleted_builds + 1, "
+                    "deleted_logs = deleted_logs + %s WHERE id = %s",
+                    (log_count, run_id),
+                )
+            other.commit()
+        other.close()  # 进程退出：租约若存在也会自动释放
+
+        # 恢复前：批次仍显示 running（查询不等清理结束）。
+        self.assertEqual(domain.fetch_run(self.conn, run_id)["status"], "running")
+
+        recovered = domain.recover_interrupted_runs(self.conn)
+        self.assertGreaterEqual(recovered, 1)
+
+        run = domain.fetch_run(self.conn, run_id)
+        self.assertEqual(run["status"], "interrupted")
+        self.assertIsNotNone(run["finished_at"])
+        self.assertEqual(run["deleted_builds"], 2)
+        self.assertEqual(run["deleted_logs"], 6)
+        items = domain.fetch_run_items(self.conn, [run_id])[run_id]
+        self.assertEqual([i["build_id"] for i in items], ids[:2])
+        self.assertEqual([i["log_count"] for i in items], [3, 3])
+        # 中断后剩余未删除的构建仍可被下一批清理。
+        self.assertEqual(run["remaining_eligible"], 3)
+
+    def test_recovery_leaves_actively_running_run_alone(self):
+        """仍有活动会话持有租约时，启动恢复不得把批次误判为中断。"""
+        other = _connect(self.schema)
+        self.addCleanup(lambda: other.closed or other.close())
+        with other.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cleanup_runs (actor, batch_limit, status) "
+                "VALUES ('oncall', 5, 'running') RETURNING id"
+            )
+            run_id = int(cur.fetchone()[0])
+        other.commit()
+        self.assertTrue(domain.acquire_run_lease(other, run_id))
+        other.commit()
+        self.assertFalse(run_lease_is_free(self.conn, run_id))
+
+        recovered = domain.recover_interrupted_runs(self.conn)
+        self.assertEqual(recovered, 0)
+        self.assertEqual(domain.fetch_run(self.conn, run_id)["status"], "running")
+
+        # 执行会话断开（等价于进程被杀）后租约自动释放，恢复才能标记中断。
+        other.close()
+        self.assertTrue(run_lease_is_free(self.conn, run_id))
+        self.assertGreaterEqual(domain.recover_interrupted_runs(self.conn), 1)
+        self.assertEqual(domain.fetch_run(self.conn, run_id)["status"], "interrupted")
+
+    def test_failed_item_write_rolls_back_group_deletion(self):
+        """某组明细写入失败时：该组构建与全部日志保留，其余构建照常按规则删除。"""
+        ids = [self._make_build(f"fail{i}", -i - 1, log_count=2) for i in range(4)]
+        bad = ids[1]
+        self.addCleanup(self._drop_block_trigger)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "CREATE OR REPLACE FUNCTION test_block_item() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN "
+                f"  IF NEW.build_id = {int(bad)} THEN "
+                "    RAISE EXCEPTION 'item write failed'; "
+                "  END IF; RETURN NEW; END $$"
+            )
+            cur.execute(
+                "CREATE TRIGGER test_block AFTER INSERT ON cleanup_run_items "
+                "FOR EACH ROW EXECUTE FUNCTION test_block_item()"
+            )
+        self.conn.commit()
+
+        outcome = domain.run_cleanup(self.conn, "oncall", limit=4)
+
+        # 按到期先后：ids[0] 最早到期……ids[3] 最晚；中间的坏构建跳过，其余照删。
+        self.assertEqual([d["build_id"] for d in outcome.deleted], [ids[3], ids[2], ids[0]])
+        self.assertEqual([f["build_id"] for f in outcome.failed], [bad])
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM builds WHERE id = %s", (bad,))
+            self.assertEqual(cur.fetchone()[0], 1)
+            cur.execute("SELECT count(*) FROM build_logs WHERE build_id = %s", (bad,))
+            self.assertEqual(cur.fetchone()[0], 2)
+        run = domain.fetch_run(self.conn, outcome.run_id)
+        items = domain.fetch_run_items(self.conn, [outcome.run_id])[outcome.run_id]
+        self.assertEqual(run["deleted_builds"], 3)
+        self.assertEqual(run["deleted_logs"], 6)
+        self.assertEqual(run["failed_builds"], 0)  # 明细写不进去，无法记录失败项
+        self.assertEqual(len([i for i in items if i["outcome"] == "deleted"]), 3)
+
+    def _drop_trigger(self, name: str, function: str) -> None:
+        try:
+            # 先结束测试连接上可能仍开着的只读事务，避免它持有表锁挡住 DROP。
+            if not self.conn.closed:
+                self.conn.rollback()
+            conn = _connect(self.schema)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SET lock_timeout = '5s'")
+                    cur.execute(f"DROP TRIGGER IF EXISTS {name} ON cleanup_run_items")
+                    cur.execute(f"DROP FUNCTION IF EXISTS {function}()")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def _drop_pause_trigger(self):
+        self._drop_trigger("test_pause", "test_pause_cleanup")
+
+    def _drop_block_trigger(self):
+        self._drop_trigger("test_block", "test_block_item")
+
 
 class WebSmokeTests(DatabaseTestCase):
     """用 Flask test client 走一遍页面，确认路由与模板可用。
@@ -392,9 +636,50 @@ class WebSmokeTests(DatabaseTestCase):
         self.assertIn("批次", body)
         self.assertIn("web-expired", body)
         self.assertIn("已删除", body)
+        self.assertIn("删除 1 个构建 / 3 条日志", body)
         with self.web_conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM builds WHERE name = 'web-new'")
             self.assertEqual(cur.fetchone()[0], 1)
+        self.web_conn.commit()
+
+    def test_run_detail_shows_interrupted_state_and_deleted_groups(self):
+        """服务恢复后打开原批次链接：能看到中断状态、删除的构建编号及各组日志条数。"""
+        self._login()
+        with self.web_conn.cursor() as cur:
+            cur.execute("SELECT id FROM builds WHERE name = 'web-expired'")
+            build_id = cur.fetchone()[0]
+
+        # 模拟上次进程在批次中途退出：批次行未结束、进程连接已断开。
+        with self.web_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO cleanup_runs (actor, batch_limit, status, deleted_builds, "
+                "deleted_logs) VALUES ('oncall', 5, 'running', 1, 3) RETURNING id"
+            )
+            run_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO cleanup_run_items (run_id, build_id, build_name, project, "
+                "log_count, expires_at, outcome) VALUES (%s, %s, 'crashed-build', 'proj', "
+                "4, now(), 'deleted')",
+                (run_id, build_id),
+            )
+        self.web_conn.commit()
+
+        conn = _connect("public")
+        try:
+            domain.recover_interrupted_runs(conn)
+        finally:
+            conn.close()
+
+        resp = self.client.get(f"/cleanup/runs/{run_id}")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_data(as_text=True)
+        self.assertIn("已中断", body)
+        self.assertIn("crashed-build", body)
+        self.assertIn("整组删除构建数", body)
+        self.assertIn("批次处理明细", body)
+        with self.web_conn.cursor() as cur:
+            cur.execute("SELECT status FROM cleanup_runs WHERE id = %s", (run_id,))
+            self.assertEqual(cur.fetchone()[0], "interrupted")
         self.web_conn.commit()
 
     def test_guard_flow_via_forms(self):

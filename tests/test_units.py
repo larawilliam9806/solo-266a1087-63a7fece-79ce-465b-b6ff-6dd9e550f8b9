@@ -161,9 +161,18 @@ class ConfigTests(unittest.TestCase):
         for name in (
             "run_cleanup", "_delete_build", "begin_guard", "commit_guard",
             "rollback_guard", "force_rollback_guard", "release_stale_open_guards",
-            "post_cleanup_summary", "fetch_run_items",
+            "post_cleanup_summary", "fetch_run_items", "recover_interrupted_runs",
+            "_record_item", "_bump_run", "_finish_run",
         ):
             self.assertIn(name, funcs)
+
+    def test_schema_tracks_run_status(self):
+        schema = (ROOT / "app" / "schema.sql").read_text(encoding="utf-8")
+        for token in ("status", "interrupted", "failed_builds", "error"):
+            self.assertIn(token, schema)
+        # 旧数据卷可就地补列，迁移语句必须存在。
+        self.assertIn("ADD COLUMN IF NOT EXISTS status", schema)
+        self.assertIn("ADD COLUMN IF NOT EXISTS error", schema)
 
 
 if __name__ == "__main__":

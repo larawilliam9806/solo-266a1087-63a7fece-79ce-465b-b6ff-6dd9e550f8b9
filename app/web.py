@@ -17,7 +17,9 @@ from flask import (
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import domain, formatting
-from .db import close_conn, get_conn, seed_bootstrap_lock, wait_for_db
+from .db import (
+    begin_snapshot, close_conn, get_conn, seed_bootstrap_lock, wait_for_db,
+)
 from .domain import DomainError
 from .seed import seed_demo
 
@@ -77,6 +79,7 @@ def _bootstrap(app: Flask) -> None:
             ensure_users(conn)
             seed_demo(conn)
             domain.release_stale_open_guards(conn)
+            domain.recover_interrupted_runs(conn)
 
 
 def ensure_users(conn) -> None:
@@ -239,6 +242,9 @@ def index():
     from flask import current_app
 
     conn = get_conn()
+    # 页面读取前先收尾已无执行会话的批次：仍在执行的批次租约被持有，保持进行中。
+    domain.recover_interrupted_runs(conn)
+    begin_snapshot(conn)
     builds = domain.load_builds(conn)
     stats = domain.fetch_stats(conn)
     open_guards = domain.list_open_guards(conn)
@@ -366,6 +372,11 @@ def cleanup():
         conn.rollback()
         flash(str(exc), "error")
         return redirect(url_for("main.index"))
+    except Exception:
+        # 批次已按中断收尾（明细与计数保留），给值班员一个可读提示而不是 500。
+        conn.rollback()
+        flash("清理批次在执行中途出错并被标记为中断，已保留中断前实际删除的结果。", "warn")
+        return redirect(url_for("main.index"))
 
     if outcome.mutex_busy:
         flash(domain.post_cleanup_summary(outcome), "warn")
@@ -382,10 +393,14 @@ def cleanup():
 @login_required
 def run_detail(run_id: int):
     conn = get_conn()
+    domain.recover_interrupted_runs(conn)
+    begin_snapshot(conn)
     run = domain.fetch_run(conn, run_id)
     if run is None:
+        conn.commit()
         abort(404)
     run["items"] = domain.fetch_run_items(conn, [run_id]).get(run_id, [])
+    conn.commit()
     return render_template("run_detail.html", run=run)
 
 
